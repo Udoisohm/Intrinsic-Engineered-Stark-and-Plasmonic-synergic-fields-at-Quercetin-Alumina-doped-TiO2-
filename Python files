@@ -1,0 +1,531 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy import special
+from scipy.constants import hbar, e, m_e
+
+# ==============================================================
+# GLOBAL STYLE (journal-style, no grid lines, bold-looking titles)
+# ==============================================================
+
+INHOUSE = {
+    "font.family": "DejaVu Sans",
+    "font.size": 11,
+    "axes.titlesize": 12,
+    "axes.labelsize": 11,
+    "legend.fontsize": 9,
+    "lines.linewidth": 2.2,
+    "axes.linewidth": 1.2,
+    "xtick.major.width": 1.0,
+    "ytick.major.width": 1.0,
+    "figure.titlesize": 13,
+}
+plt.rcParams.update(INHOUSE)
+
+
+# =========================
+# PHYSICAL HELPER FUNCTIONS
+# =========================
+
+# --- Rosen–Morse II potential (asymmetric Pöschl–Teller) in eV ---
+def V_RM2(r_nm, U=1.0, W=0.15, a_nm=0.3, r0_nm=0.0):
+    """
+    Rosen–Morse II potential:
+        V(r) = -U * sech^2((r-r0)/a) + W * tanh((r-r0)/a)
+    r_nm : position in nm (numpy array)
+    U, W : depths (eV)
+    a_nm : range (nm)
+    """
+    u = (r_nm - r0_nm) / a_nm
+    sech2 = 1.0 / np.cosh(u) ** 2
+    return -U * sech2 + W * np.tanh(u)
+
+
+# --- Linear band-bending ramp (oxide side) in eV ---
+def V_ramp(r_nm, F0_V_per_nm=1.0, r_int_nm=1.0, Ld_nm=3.0):
+    """
+    Simple linear ramp across depletion layer Ld:
+        V_ramp = 0            for r <= r_int
+               = e F0 (r-r_int) for r_int < r < r_int+Ld
+               = e F0 Ld        for r >= r_int+Ld
+    Returned in eV.
+    """
+    V = np.zeros_like(r_nm)
+    slope_eV_per_nm = e * F0_V_per_nm / e  # = F0 in eV/nm (e cancels)
+    # Three regions
+    mask1 = r_nm <= r_int_nm
+    mask2 = (r_nm > r_int_nm) & (r_nm < r_int_nm + Ld_nm)
+    mask3 = r_nm >= r_int_nm + Ld_nm
+    V[mask1] = 0.0
+    V[mask2] = slope_eV_per_nm * (r_nm[mask2] - r_int_nm)
+    V[mask3] = slope_eV_per_nm * Ld_nm
+    return V
+
+
+def V_eff(r_nm, F0_V_per_nm=1.0, U=1.0, W=0.15, a_nm=0.3, r0_nm=0.0,
+          r_int_nm=1.0, Ld_nm=3.0):
+    """Effective potential = Rosen–Morse II + band-bending ramp."""
+    return V_RM2(r_nm, U, W, a_nm, r0_nm) + V_ramp(r_nm, F0_V_per_nm, r_int_nm, Ld_nm)
+
+
+def E_field_from_potential(r_nm, V_eV):
+    """
+    Effective electric field F = - (1/e) dV/dr.
+    Returns F in V/nm (since V in eV and r in nm).
+    """
+    dV_dr = np.gradient(V_eV, r_nm)  # eV / nm
+    F_V_per_nm = -dV_dr  # because e cancels as in V_ramp
+    return F_V_per_nm
+
+
+# --- Triangular-barrier tunnelling (DC transmission) ---
+def T_dc(F0_V_per_nm, Eb_eV=0.9, mu_red_me=0.2):
+    """
+    Approximate WKB transmission through a triangular Stark barrier:
+        T ~ exp[-(4/3) sqrt(2 μ) Eb^(3/2) / (ħ e F)]
+    F0 in V/nm, Eb in eV, μ in units of m_e.
+    """
+    F_V_per_m = F0_V_per_nm * 1e9
+    mu = mu_red_me * m_e
+    Eb_J = Eb_eV * e
+    # exponent must be dimensionless
+    exponent = (4.0 / 3.0) * np.sqrt(2 * mu) * Eb_J ** 1.5 / (hbar * e * F_V_per_m)
+    return np.exp(-exponent)
+
+
+# --- DC Stark shift (second-order) ---
+def E_dc_shift(F0_V_per_nm, delta_mu_e_nm=0.18, alpha_dc_e_nm2=0.25):
+    """
+    Simple polynomial Stark shift in eV:
+        ΔE = -Δμ F - 0.5 α F^2
+    where F in V/nm, Δμ in (e·nm), α in (e·nm^2 / V).
+    These are effective parameters fit to Table 4.2 in the thesis.
+    """
+    F = np.array(F0_V_per_nm, dtype=float)
+    return -delta_mu_e_nm * F - 0.5 * alpha_dc_e_nm2 * F ** 2
+
+
+# --- AC Stark (ponderomotive) shift from high-frequency drive ---
+def E_ac_shift(deltaF_V_per_nm, omega_eV=4.0, mu_red_me=0.2):
+    """
+    AC Stark shift in high-frequency limit:
+        ΔE_AC = (e δF)^2 / (4 μ ω^2)
+    δF in V/nm, ω in eV (ħω), μ in units of m_e.
+    Returns eV.
+    """
+    mu = mu_red_me * m_e
+    # Convert δF (V/nm) to SI: V/m
+    deltaF_V_per_m = deltaF_V_per_nm * 1e9
+    omega_J = omega_eV * e / hbar  # rad/s
+    deltaE_J = (e ** 2 * deltaF_V_per_m ** 2) / (4.0 * mu * omega_J ** 2)
+    return deltaE_J / e  # to eV
+
+
+# =================
+# FIGURE 1
+# =================
+
+def figure 1():
+    """
+    Figure 1: Effective potential landscape and spatial distribution.
+    Left: V_eff(r) for different F0.
+    Right: corresponding effective fields.
+    """
+    r_nm = np.linspace(-1.0, 8.0, 800)
+    F0_list = [0.0, 0.5, 1.0]  # V/nm ~ (0, 0.05, 0.1 V/Å)
+    colors = ["#1b9e77", "#d95f02", "#7570b3"]
+
+    fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.2), sharex=True)
+    axV, axF = axes
+
+    for F0, c in zip(F0_list, colors):
+        V = V_eff(r_nm, F0_V_per_nm=F0,
+                  U=1.0, W=0.15, a_nm=0.3,
+                  r0_nm=0.0, r_int_nm=1.0, Ld_nm=3.0)
+        F = E_field_from_potential(r_nm, V)
+        label = fr"$F_0={F0:.1f}\,\mathrm{{V\,nm^{{-1}}}}$"
+        axV.plot(r_nm, V, label=label)
+        axF.plot(r_nm, F, label=label)
+
+    axV.set_xlabel(r"$r\ \mathrm{(nm)}$")
+    axV.set_ylabel(r"$V_\mathrm{eff}(r)\ \mathrm{(eV)}$")
+    axV.set_title("Effective Potential Landscape")
+    axV.legend(frameon=False)
+
+    axF.set_xlabel(r"$r\ \mathrm{(nm)}$")
+    axF.set_ylabel(r"$F_\mathrm{eff}(r)\ \mathrm{(V\,nm^{-1})}$")
+    axF.set_title("Intrinsic Stark Field Profile")
+
+    for ax in axes:
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    fig.tight_layout()
+    return fig
+
+
+# =================
+# FIGURE 2
+# =================
+
+def figure2():
+    """
+    Figure 2: DC Stark shift of Frenkel excitons in quercetin–TiO2 hybrids.
+    Left: excitonic energies vs F0.
+    Right: binding energy vs F0.
+    """
+    F0 = np.linspace(0.0, 2.0, 200)  # V/nm
+    Eb0 = 0.90  # eV (zero-field binding)
+    E0_0 = -Eb0  # ground exciton at -Eb
+    E1_0 = -0.40  # first excited bound state (example)
+
+    dE_dc = E_dc_shift(F0, delta_mu_e_nm=0.18, alpha_dc_e_nm2=0.25)
+    # For simplicity: use same shift form with slightly smaller coefficients for excited state
+    dE_dc_exc = E_dc_shift(F0, delta_mu_e_nm=0.12, alpha_dc_e_nm2=0.18)
+
+    E0 = E0_0 + dE_dc
+    E1 = E1_0 + dE_dc_exc
+
+    Eb = -E0  # binding energy ~ -ground-state
+
+    fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.2))
+    axE, axEb = axes
+
+    axE.plot(F0, E0, label=r"$E_0(F_0)$")
+    axE.plot(F0, E1, linestyle="--", label=r"$E_1(F_0)$")
+    axE.set_xlabel(r"$F_0\ \mathrm{(V\,nm^{-1})}$")
+    axE.set_ylabel(r"Exciton energy $E_n(F_0)\ \mathrm{(eV)}$")
+    axE.set_title("Field-Dressed Exciton Levels")
+    axE.legend(frameon=False)
+    axE.spines["top"].set_visible(False)
+    axE.spines["right"].set_visible(False)
+
+    axEb.plot(F0, Eb, color="#d95f02")
+    axEb.set_xlabel(r"$F_0\ \mathrm{(V\,nm^{-1})}$")
+    axEb.set_ylabel(r"Binding energy $E_b(F_0)\ \mathrm{(eV)}$")
+    axEb.set_title("DC Stark Reduction of $E_b$")
+    axEb.spines["top"].set_visible(False)
+    axEb.spines["right"].set_visible(False)
+
+    fig.tight_layout()
+    return fig
+
+
+# =================
+# FIGURE 3
+# =================
+
+def figure 3():
+    """
+    Figure 3: Field-enhanced quantum transmission T(E,F0)
+    We show T(F0) for different Eb and a 2D map T(E,F0) using a simple model.
+    """
+    F0 = np.linspace(0.1, 2.0, 300)  # V/nm
+    Eb_vals = [0.5, 0.7, 0.9]
+    colors = ["#1b9e77", "#d95f02", "#7570b3"]
+
+    fig = plt.figure(figsize=(7.0, 3.2))
+    ax1 = fig.add_subplot(1, 2, 1)
+
+    for Eb, c in zip(Eb_vals, colors):
+        T = T_dc(F0, Eb_eV=Eb, mu_red_me=0.2)
+        ax1.semilogy(F0, T, label=fr"$E_b={Eb:.1f}\,\mathrm{{eV}}$", color=c)
+
+    ax1.set_xlabel(r"$F_0\ \mathrm{(V\,nm^{-1})}$")
+    ax1.set_ylabel(r"Transmission $T(F_0)$")
+    ax1.set_title("Field-Enhanced Transmission (DC)")
+    ax1.legend(frameon=False)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+
+    # 2D map T(E,F0) in reduced model:
+    ax2 = fig.add_subplot(1, 2, 2)
+    E = np.linspace(0.2, 1.2, 150)  # "incident energy"
+    F0_grid, E_grid = np.meshgrid(F0, E)
+    # Effective barrier Eb_eff = Eb0 - (E - reference)
+    Eb0 = 0.9
+    Eb_eff = np.maximum(Eb0 - (E_grid - 0.6), 0.05)
+    T_map = T_dc(F0_grid, Eb_eV=Eb_eff, mu_red_me=0.2)
+
+    im = ax2.pcolormesh(F0, E, T_map, shading="auto")
+    ax2.set_xlabel(r"$F_0\ \mathrm{(V\,nm^{-1})}$")
+    ax2.set_ylabel(r"$E\ \mathrm{(eV)}$")
+    ax2.set_title(r"$T(E,F_0)$ map")
+    cbar = fig.colorbar(im, ax=ax2)
+    cbar.set_label(r"$T$")
+
+    for ax in [ax2]:
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    fig.tight_layout()
+    return fig
+
+
+# =================
+# FIGURE 4
+# =================
+
+def _eigenstates_1d(r_nm, F0_V_per_nm=0.0,
+                    U=1.0, W=0.15, a_nm=0.3,
+                    r0_nm=0.0, r_int_nm=1.0, Ld_nm=3.0,
+                    mu_red_me=0.2, n_states=3):
+    """
+    Simple finite-difference eigenproblem for 1D Schrödinger equation
+    in the effective potential V_eff(r). Returns eigenvalues (eV) and
+    normalized eigenfunctions.
+    """
+    from scipy.sparse import diags
+    from scipy.sparse.linalg import eigsh
+
+    # grid
+    r = r_nm
+    dr_nm = r[1] - r[0]
+    dr_m = dr_nm * 1e-9
+
+    V = V_eff(r, F0_V_per_nm=F0_V_per_nm,
+              U=U, W=W, a_nm=a_nm,
+              r0_nm=r0_nm, r_int_nm=r_int_nm, Ld_nm=Ld_nm)  # eV
+
+    mu = mu_red_me * m_e
+    prefactor = (hbar ** 2) / (2 * mu * e * dr_m ** 2)  # in eV
+
+    main_diag = 2 * prefactor + V
+    off_diag = -prefactor * np.ones_like(r[:-1])
+
+    H = diags([off_diag, main_diag, off_diag], offsets=[-1, 0, 1], format="csr")
+
+    vals, vecs = eigsh(H, k=n_states, which="SA")
+    idx = np.argsort(vals)
+    vals = vals[idx]
+    vecs = vecs[:, idx]
+
+    # normalize eigenfunctions
+    for i in range(n_states):
+        norm = np.trapz(np.abs(vecs[:, i]) ** 2, r_nm)
+        vecs[:, i] /= np.sqrt(norm)
+
+    return vals, vecs, V
+
+
+def figure 4():
+    """
+    Figure 4: Exciton confinement and Stark-driven delocalization.
+    Panel (a) low-field wavefunctions; (b) near-threshold wavefunctions.
+    """
+    r_nm = np.linspace(-1.0, 8.0, 1200)
+
+    # Low-field
+    E_low, psi_low, V_low = _eigenstates_1d(r_nm, F0_V_per_nm=0.2)
+    # Near-threshold
+    E_high, psi_high, V_high = _eigenstates_1d(r_nm, F0_V_per_nm=1.0)
+
+    fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.2), sharey=True)
+    ax1, ax2 = axes
+
+    # Plot |psi|^2 with offset
+    for i, (E, psi, V, ax, title) in enumerate([
+        (E_low, psi_low, V_low, ax1, "Sub-Threshold Confinement"),
+        (E_high, psi_high, V_high, ax2, "Near-Threshold Delocalization")
+    ]):
+        ax2V = ax.twinx()
+        for n, style in zip(range(2), ["-", "--"]):
+            ax.plot(r_nm, np.abs(psi[:, n]) ** 2,
+                    linestyle=style,
+                    label=fr"$|\psi_{{{n}}}(r)|^2$")
+        ax.set_xlabel(r"$r\ \mathrm{(nm)}$")
+        ax.set_ylabel(r"$|\psi_n(r)|^2$")
+        ax.set_title(title)
+        ax2V.plot(r_nm, V, alpha=0.4)
+        ax2V.set_ylabel(r"$V_\mathrm{eff}(r)\ \mathrm{(eV)}$")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax2V.spines["top"].set_visible(False)
+        ax2V.spines["right"].set_visible(False)
+        if i == 0:
+            ax.legend(frameon=False, loc="upper right")
+
+    fig.tight_layout()
+    return fig
+
+
+# =================
+# FIGURE 5
+# =================
+
+def figure 5():
+    """
+    Figure 4.5: Field-amplitude dependence of AC Stark shifts.
+    Left: ΔE_AC vs δF for different ω.
+    Right: Reduced binding energy vs δF including DC+AC effects.
+    """
+    deltaF = np.linspace(0.0, 2.0, 200)  # V/nm
+    omega_list = [3.0, 4.0, 5.0]  # eV (ħω)
+    colors = ["#1b9e77", "#d95f02", "#7570b3"]
+
+    fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.2))
+    ax1, ax2 = axes
+
+    Eb0 = 0.9
+    F0 = 1.0  # V/nm for DC bias
+
+    for omega_eV, c in zip(omega_list, colors):
+        dE_ac = E_ac_shift(deltaF, omega_eV=omega_eV, mu_red_me=0.2)
+        ax1.plot(deltaF, dE_ac, label=fr"$\hbar\omega={omega_eV:.1f}\,\mathrm{{eV}}$", color=c)
+
+        # full binding after DC+AC:
+        dE_dc = E_dc_shift(F0, delta_mu_e_nm=0.18, alpha_dc_e_nm2=0.25)
+        Eb_eff = Eb0 - dE_dc - dE_ac
+        ax2.plot(deltaF, Eb_eff, color=c, label=fr"$\hbar\omega={omega_eV:.1f}\,\mathrm{{eV}}$")
+
+    ax1.set_xlabel(r"$\delta F\ \mathrm{(V\,nm^{-1})}$")
+    ax1.set_ylabel(r"$\Delta E_\mathrm{AC}\ \mathrm{(eV)}$")
+    ax1.set_title("AC Stark Shift vs Near-Field Amplitude")
+    ax1.legend(frameon=False)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+
+    ax2.set_xlabel(r"$\delta F\ \mathrm{(V\,nm^{-1})}$")
+    ax2.set_ylabel(r"$E_b^\mathrm{eff}\ \mathrm{(eV)}$")
+    ax2.set_title("Field-Renormalized Binding Energy")
+    ax2.legend(frameon=False)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    fig.tight_layout()
+    return fig
+
+
+# =================
+# FIGURE 6
+# =================
+
+def figure 6():
+    """
+    Figure 4.6: Tien–Gordon sideband spectrum and Floquet quasi-energy structure.
+    (a,b) J_m(α)^2 vs α.
+    (c) quasi-energies vs F0 at fixed ω.
+    (d) quasi-energies vs ω at fixed F0.
+    """
+    fig, axes = plt.subplots(2, 2, figsize=(7.2, 5.6))
+    ax_a, ax_b, ax_c, ax_d = axes.flatten()
+
+    # (a) Sideband weights vs α
+    alpha = np.linspace(0.0, 3.0, 400)
+    for m, style in zip(range(3), ["-", "--", ":"]):
+        Jm = special.jv(m, alpha)
+        ax_a.plot(alpha, Jm ** 2, linestyle=style, label=fr"$J_{m}^2(\alpha)$")
+    ax_a.set_xlabel(r"$\alpha$")
+    ax_a.set_ylabel(r"Sideband weight $J_m^2(\alpha)$")
+    ax_a.set_title("Tien–Gordon Sideband Spectrum")
+    ax_a.legend(frameon=False)
+    ax_a.spines["top"].set_visible(False)
+    ax_a.spines["right"].set_visible(False)
+
+    # (b) cumulative weight of |m|<=2
+    weight = sum(special.jv(m, alpha) ** 2 for m in range(-2, 3))
+    ax_b.plot(alpha, weight)
+    ax_b.set_xlabel(r"$\alpha$")
+    ax_b.set_ylabel(r"$\sum_{|m|\le 2} J_m^2(\alpha)$")
+    ax_b.set_title("Low-Order Sideband Contribution")
+    ax_b.spines["top"].set_visible(False)
+    ax_b.spines["right"].set_visible(False)
+
+    # Simple 2-level Floquet model:
+    F0 = np.linspace(0.2, 2.0, 200)
+    Delta0 = 0.6  # zero-field gap (eV)
+    kappa = 0.2   # Stark tuning coefficient: Δ(F0)=Δ0 - κF0
+    V_coupling = 0.10  # eV
+
+    DeltaF = Delta0 - kappa * F0
+    eps_plus = 0.5 * np.sqrt(DeltaF ** 2 + (2 * V_coupling) ** 2)
+    eps_minus = -eps_plus
+
+    ax_c.plot(F0, eps_plus, label=r"$\varepsilon_+$")
+    ax_c.plot(F0, eps_minus, label=r"$\varepsilon_-$")
+    ax_c.axvline(Delta0 / kappa, linestyle=":", alpha=0.7)
+    ax_c.set_xlabel(r"$F_0\ \mathrm{(V\,nm^{-1})}$")
+    ax_c.set_ylabel(r"Quasi-energy $\varepsilon_\pm$ (eV)")
+    ax_c.set_title("Floquet Quasi-Energies vs DC Field")
+    ax_c.legend(frameon=False)
+    ax_c.spines["top"].set_visible(False)
+    ax_c.spines["right"].set_visible(False)
+
+    # (d) quasi-energies vs photon energy at fixed F0
+    F0_fix = 1.0
+    hbar_omega = np.linspace(0.2, 1.2, 200)  # eV
+    DeltaF_fix = Delta0 - kappa * F0_fix
+    # resonance line at ℏω = Δ(F0)
+    ax_d.plot(hbar_omega, np.full_like(hbar_omega, DeltaF_fix / 2), linestyle="--")
+    ax_d.plot(hbar_omega, -np.full_like(hbar_omega, DeltaF_fix / 2), linestyle="--")
+    ax_d.axvline(DeltaF_fix, linestyle=":", alpha=0.7)
+    ax_d.set_xlabel(r"$\hbar\omega\ \mathrm{(eV)}$")
+    ax_d.set_ylabel(r"Quasi-energy (schematic)")
+    ax_d.set_title("Floquet Quasi-Energies vs Photon Energy")
+    ax_d.spines["top"].set_visible(False)
+    ax_d.spines["right"].set_visible(False)
+
+    fig.tight_layout()
+    return fig
+
+
+# =================
+# FIGURE 7
+# =================
+
+def figure7():
+    """
+    Figure 7: Duty-cycle enhancement and transmission scaling in the threshold-crossing regime.
+    Uses the analytical expressions in Eqs. (3.61)–(3.63).
+    """
+    Fc = 1.0   # critical field (V/nm)
+    F0 = 0.5   # background DC field (V/nm)
+    FAC_over_Fc = np.linspace(0.0, 2.5, 300)
+    FAC = FAC_over_Fc * Fc
+
+    # Duty cycle η
+    eta = np.zeros_like(FAC)
+    mask = (F0 + FAC > Fc) & (Fc > F0)
+    eta[mask] = (1.0 / np.pi) * np.arccos((Fc - F0) / FAC[mask])
+
+    # Transmission scaling: T ~ exp[-β(Fc-F0)] + I0(β δF)
+    beta_vals = [0.5, 1.0, 2.0]
+
+    fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.2))
+    ax_eta, ax_T = axes
+
+    ax_eta.plot(FAC_over_Fc, eta)
+    ax_eta.set_xlabel(r"$F_\mathrm{AC}/F_c$")
+    ax_eta.set_ylabel(r"Duty cycle $\eta$")
+    ax_eta.set_title("Duty Cycle in Threshold-Crossing Regime")
+    ax_eta.spines["top"].set_visible(False)
+    ax_eta.spines["right"].set_visible(False)
+
+    for beta in beta_vals:
+        T_eff = np.exp(-beta * (Fc - F0)) + special.i0(beta * FAC)
+        ax_T.plot(FAC_over_Fc, T_eff,
+                  label=fr"$\beta={beta:.1f}$")
+
+    ax_T.set_xlabel(r"$F_\mathrm{AC}/F_c$")
+    ax_T.set_ylabel(r"$T_\mathrm{eff}$ (arb. units)")
+    ax_T.set_title("Duty-Cycle-Enhanced Transmission")
+    ax_T.legend(frameon=False)
+    ax_T.spines["top"].set_visible(False)
+    ax_T.spines["right"].set_visible(False)
+
+    fig.tight_layout()
+    return fig
+
+
+# =================
+# FIGURE 8
+# =================
+
+def figure8():
+    """
+    Figure 8: ROS-mediated hydrocarbon mineralization kinetics.
+    (a) Injection probability vs field.
+    (b) ROS generation rate vs field.
+    (c) Oil concentration vs time for different fields.
+    (d) Half-life vs effective ROS rate.
+    """
+    F0 = np.linspace(0.
